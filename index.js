@@ -8,6 +8,7 @@ import { fromNodeHeaders } from "better-auth/node";
 import { client, db } from "./lib/db.js";
 import { auth } from "./lib/auth.js";
 import { initMqtt, publishWake, dispatchNextPendingOrder } from "./lib/mqtt.js";
+import { savePushToken, removePushToken, notifyOrderCompleted, notifyOrderFailed } from "./lib/push.js";
 
 dotenv.config();
 const app = express();
@@ -75,6 +76,36 @@ function requireRole(allowedRoles) {
 
 app.get("/api/whoami", requireAuth, (req, res) => {
   res.json(req.user);
+});
+
+// ── Push notification tokens ───────────────────────────
+// The mobile app sends its FCM token here once a user is signed in.
+app.post("/api/push/register", requireAuth, async (req, res) => {
+  try {
+    const { token, platform } = req.body || {};
+    if (typeof token !== "string" || token.length < 20 || token.length > 4096) {
+      return res.status(400).json({ error: "Invalid token" });
+    }
+    const safePlatform = ["android", "ios"].includes(platform) ? platform : null;
+    await savePushToken(req.user.id, token, safePlatform);
+    res.json({ success: true });
+  } catch (error) {
+    console.error("Error saving push token:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Called on sign-out so this phone stops getting the account's notifications.
+app.post("/api/push/unregister", requireAuth, async (req, res) => {
+  try {
+    const { token } = req.body || {};
+    if (typeof token !== "string") return res.status(400).json({ error: "Invalid token" });
+    await removePushToken(req.user.id, token);
+    res.json({ success: true });
+  } catch (error) {
+    console.error("Error removing push token:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
 });
 
 const productsCollection = db.collection("products");
@@ -166,6 +197,8 @@ async function failOrderInternal(order, reason) {
     { _id: order._id },
     { $set: { status: "failed", failedAt: new Date(), failureReason: reason, stockRestored: true } }
   );
+
+  await notifyOrderFailed(order, reason, order.status);
 
   // A failed order frees up the device, so pop the next queued order (if
   // any). This is the one place shared by every failure path — the
@@ -736,6 +769,9 @@ app.patch("/api/devices/by-token/:token/orders/:orderId/complete", async (req, r
         }
       }
       console.log(`[order] ${order._id} completed late after timeout — refunded stock taken back`);
+    }
+    if (claimed.modifiedCount === 1) {
+      await notifyOrderCompleted(order);
     }
     res.json({ success: true });
   } catch (error) {
@@ -1402,6 +1438,7 @@ app.patch("/api/orders/:id/complete", requireAuth, requireRole(["owner", "admin"
       { _id: order._id },
       { $set: { ...dispensedFieldsSet, status: "completed", completedAt: new Date() } }
     );
+    await notifyOrderCompleted(order);
 
     // Same as the device/MQTT completion paths — free up the device for
     // whatever's queued behind this order.
