@@ -1,5 +1,11 @@
 import express, { json, urlencoded } from "express";
 import { initSSLCommerzPayment, validateSSLCommerzPayment } from "./lib/sslcommerz.js";
+import {
+  initiatePayStationPayment,
+  verifyPayStationPayment,
+  invoiceForOrder,
+  PAYSTATION_MIN_AMOUNT,
+} from "./lib/paystation.js";
 import cors from "cors";
 import dotenv from "dotenv";
 import { randomUUID } from "crypto";
@@ -232,6 +238,13 @@ async function expireStaleOrders(extraFilter = {}) {
     .toArray();
 
   for (const order of staleOrders) {
+    // A PayStation payment may have gone through even though the redirect
+    // never reached us (closed tab, lost connection). Ask once more before
+    // giving up on it, so a paid order is never failed.
+    if (order.status === "payment_pending" && order.payment?.provider === "paystation") {
+      const outcome = await settlePayStationOrder(order);
+      if (outcome !== "pending") continue;
+    }
     await failOrderInternal(order, "timeout");
   }
 }
@@ -1205,7 +1218,18 @@ app.post("/api/orders", requireAuth, async (req, res) => {
     }
 
     const { paymentMethod } = req.body;
-    const isOnlinePayment = paymentMethod === "sslcommerz";
+    const isPayStation = paymentMethod === "paystation";
+    const isOnlinePayment = paymentMethod === "sslcommerz" || isPayStation;
+
+    if (isPayStation && total < PAYSTATION_MIN_AMOUNT) {
+      for (const item of decremented) {
+        await productsCollection.updateOne(
+          { deviceId, slotNumber: item.slotNumber },
+          { $inc: { stock: item.qty } }
+        );
+      }
+      return res.status(400).json({ error: `Online payment needs a total of at least ৳${PAYSTATION_MIN_AMOUNT}.` });
+    }
 
     const newOrder = {
       customerId: req.user.id,
@@ -1227,7 +1251,33 @@ app.post("/api/orders", requireAuth, async (req, res) => {
     const result = await ordersCollection.insertOne(newOrder);
 
     let paymentUrl = null;
-    if (isOnlinePayment) {
+    if (isPayStation) {
+      const orderId = result.insertedId.toString();
+      const invoiceNumber = invoiceForOrder(orderId);
+      try {
+        await ordersCollection.updateOne(
+          { _id: result.insertedId },
+          { $set: { "payment.invoiceNumber": invoiceNumber } }
+        );
+        const customer = await userCollection.findOne({ _id: new ObjectId(req.user.id) });
+        const serverUrl = process.env.SERVER_URL || "https://vending-server.vercel.app";
+        const paymentInit = await initiatePayStationPayment({
+          invoiceNumber,
+          amount: total,
+          reference: `${deviceId}_N`,
+          customerName: customer?.name || "Dispo Customer",
+          customerPhone: customer?.phone || "01700000000",
+          customerEmail: customer?.email || "customer@dispo.app",
+          callbackUrl: `${serverUrl}/api/payments/paystation/callback`,
+        });
+        paymentUrl = paymentInit.paymentUrl;
+        newOrder.payment.invoiceNumber = invoiceNumber;
+      } catch (paymentErr) {
+        console.error("[paystation] Init error:", paymentErr);
+        await failOrderInternal({ ...newOrder, _id: result.insertedId }, "payment_init_failed");
+        return res.status(502).json({ error: "Couldn't start the payment. Please try again." });
+      }
+    } else if (isOnlinePayment) {
       try {
         const customer = await userCollection.findOne({ _id: new ObjectId(req.user.id) });
         const paymentInit = await initSSLCommerzPayment({
@@ -1355,6 +1405,17 @@ app.get("/api/orders/:id", requireAuth, async (req, res) => {
       if (!device || device.ownerId !== req.user.id) {
         return res.status(403).json({ error: "Not your order" });
       }
+    }
+
+    // PayStation hasn't confirmed this payment yet — ask again while the
+    // customer is watching (throttled so 2.5s polling doesn't hammer it).
+    if (
+      order.status === "payment_pending" &&
+      order.payment?.provider === "paystation" &&
+      order.payment?.returnedAt &&
+      Date.now() - new Date(order.payment.lastVerifiedAt || 0).getTime() > PAYSTATION_REVERIFY_MS
+    ) {
+      await settlePayStationOrder(order);
     }
 
     await expireStaleOrders({ _id: order._id });
@@ -1519,6 +1580,114 @@ function sendClientRedirect(res, targetUrl, message = "Redirecting to Dispo...")
 </body>
 </html>`);
 }
+
+// ── PayStation Payments ───────────────────────────────
+const PAYSTATION_REVERIFY_MS = 5000;
+const isFailureStatus = (s) => /fail|cancel|reject|declin/i.test(String(s || ""));
+const isCancelStatus = (s) => /cancel/i.test(String(s || ""));
+
+// Confirms a PayStation order with PayStation itself — the redirect alone is
+// never trusted. Returns "paid", "failed" or "pending" (not confirmed yet,
+// ask again later). Safe to call repeatedly: only the first call that sees
+// a verified payment moves the order on.
+async function settlePayStationOrder(order, { trxId = null, redirectStatus = null } = {}) {
+  if (order.status !== "payment_pending") {
+    return order.payment?.status === "PAID" ? "paid" : "failed";
+  }
+
+  let result = null;
+  try {
+    result = await verifyPayStationPayment({
+      trxId: trxId || order.payment?.trxId || null,
+      invoiceNumber: order.payment?.invoiceNumber || invoiceForOrder(order._id.toString()),
+    });
+  } catch (err) {
+    console.error(`[paystation] Verify failed for order ${order._id}:`, err.message);
+  }
+  await ordersCollection.updateOne({ _id: order._id }, { $set: { "payment.lastVerifiedAt": new Date() } });
+
+  if (result?.verified) {
+    // The trx id in the redirect must be the one PayStation confirms, and
+    // the amount must cover the order — otherwise don't release anything.
+    if (trxId && result.transactionId && result.transactionId !== trxId) {
+      console.warn(`[paystation] Order ${order._id}: redirect trx ${trxId} != verified ${result.transactionId}`);
+      return "pending";
+    }
+    if (!(result.amount >= order.total - 0.01)) {
+      console.warn(`[paystation] Order ${order._id}: paid ${result.amount}, expected ${order.total}`);
+      return "pending";
+    }
+
+    const claimed = await ordersCollection.updateOne(
+      { _id: order._id, status: "payment_pending" },
+      {
+        $set: {
+          status: "pending",
+          "payment.status": "PAID",
+          "payment.trxId": result.transactionId,
+          "payment.method": result.method,
+          "payment.amountPaid": result.amount,
+          "payment.paidAt": new Date(),
+        },
+      }
+    );
+    if (claimed.modifiedCount === 1) {
+      const device = await devicesCollection.findOne({ _id: new ObjectId(order.deviceId) });
+      if (device) await dispatchNextPendingOrder(device);
+    }
+    return "paid";
+  }
+
+  // Only give up when PayStation (or its redirect) says it failed — a
+  // verify error or "still processing" stays pending.
+  if (result && (isFailureStatus(redirectStatus) || isFailureStatus(result.trxStatus))) {
+    const reason = isCancelStatus(redirectStatus) || isCancelStatus(result.trxStatus) ? "payment_cancelled" : "payment_failed";
+    await failOrderInternal(order, reason);
+    return "failed";
+  }
+  return "pending";
+}
+
+// PayStation sends the customer's browser here after payment, with
+// status, invoice_number and trx_id in the query string.
+async function payStationCallback(req, res) {
+  const params = { ...(req.body || {}), ...req.query };
+  const invoiceNumber = String(params.invoice_number || params.invoiceNumber || "");
+  const trxId = params.trx_id || params.trxId || null;
+  const redirectStatus = params.status || null;
+  const clientUrl = process.env.CLIENT_URL || "https://dispo-client.vercel.app";
+  const back = (orderId, payment, message) =>
+    sendClientRedirect(res, `${clientUrl}/shop/checkout?orderId=${orderId || ""}&payment=${payment}`, message);
+
+  const orderId = invoiceNumber.startsWith("INV_") ? invoiceNumber.slice(4) : "";
+  if (!ObjectId.isValid(orderId)) {
+    return back("", "failed", "Returning to Dispo...");
+  }
+
+  try {
+    const order = await ordersCollection.findOne({ _id: new ObjectId(orderId) });
+    if (!order || order.payment?.provider !== "paystation" || order.payment?.invoiceNumber !== invoiceNumber) {
+      return back("", "failed", "Returning to Dispo...");
+    }
+
+    await ordersCollection.updateOne({ _id: order._id }, { $set: { "payment.returnedAt": new Date() } });
+    const outcome = await settlePayStationOrder(order, { trxId, redirectStatus });
+
+    if (outcome === "paid") return back(orderId, "success", "Payment verified! Returning to Dispo...");
+    if (outcome === "failed") {
+      const fresh = await ordersCollection.findOne({ _id: order._id }, { projection: { failureReason: 1 } });
+      return fresh?.failureReason === "payment_cancelled"
+        ? back(orderId, "cancelled", "Payment cancelled. Returning to Dispo...")
+        : back(orderId, "failed", "Returning to Dispo...");
+    }
+    return back(orderId, "pending", "Confirming your payment...");
+  } catch (error) {
+    console.error("[paystation] Callback error:", error);
+    return back(orderId, "pending", "Confirming your payment...");
+  }
+}
+app.get("/api/payments/paystation/callback", payStationCallback);
+app.post("/api/payments/paystation/callback", payStationCallback);
 
 // ── SSLCOMMERZ Payment Callbacks ──────────────────────
 app.post("/api/payments/sslcommerz/success", async (req, res) => {
